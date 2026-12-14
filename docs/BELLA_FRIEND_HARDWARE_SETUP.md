@@ -21,7 +21,7 @@ These are source assignments, not verified physical wiring. For a connector-by-c
 
 ## Configure and build
 
-1. Install PlatformIO Core or the PlatformIO IDE extension. The compile target is `esp32dev` with a nominal 4 MB flash partition; confirm the actual board and flash capacity before flashing.
+1. Recommended: install VS Code and the PlatformIO IDE extension, then open `firmware/bella_esp32`. The project is ESP-IDF managed by PlatformIO, not an Arduino IDE sketch. See [`BELLA_VSCODE_PLATFORMIO_QUICKSTART.md`](BELLA_VSCODE_PLATFORMIO_QUICKSTART.md). The compile target is `esp32dev` with a nominal 4 MB flash partition; confirm the actual board and flash capacity before flashing.
 2. The main firmware uses the USB provisioning/NVS workflow; do **not** copy `secrets.h.example` or edit C++ to set credentials. Keep TLS verification enabled and use the exact `wss://<developer-host>/ws/device` endpoint.
 3. From the repository root, choose `diagnostic` unless the friend has positively identified a matching display. The helper creates/removes its own temporary drive alias to handle workspace paths with spaces:
 

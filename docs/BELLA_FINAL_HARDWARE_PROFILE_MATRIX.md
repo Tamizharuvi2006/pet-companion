@@ -11,6 +11,9 @@ Every entry is a compile-time candidate, not an identified physical part. Defaul
 | `ili9341-240x320` | `bella_esp32_ili9341_240x320` | Espressif ILI9341 component | 240×320 RGB565 | 26 MHz, rotation 0 | 16-row internal DMA tile, 7,680 bytes; no backlight GPIO assigned |
 | `st7735-128x160` | `bella_esp32_st7735_128x160` | Waveshare `esp_lcd_st7735` component | 128×160 RGB565 | 26 MHz, rotation 0 | 16-row internal DMA tile, 4,096 bytes; no backlight GPIO assigned |
 | `touch4-ptt-momentary` | `bella_esp32_touch4_ptt_momentary` | Base diagnostic TFT + explicit Touch 4 long-press PTT | no TFT selected | no TFT selected | PTT profile is only for a physically verified momentary TTP223; toggle/latch mode is unsupported |
+| `st7789-240x240-touch4-ptt-momentary` | `bella_esp32_st7789_240x240_touch4_ptt_momentary` | ST7789 TFT + Touch 4 long-press PTT | 240×240 RGB565 | 26 MHz, rotation 0 | Combined candidate; exact panel and momentary TTP223 must be confirmed |
+| `ili9341-240x320-touch4-ptt-momentary` | `bella_esp32_ili9341_240x320_touch4_ptt_momentary` | ILI9341 TFT + Touch 4 long-press PTT | 240×320 RGB565 | 26 MHz, rotation 0 | Combined candidate; exact panel and momentary TTP223 must be confirmed |
+| `st7735-128x160-touch4-ptt-momentary` | `bella_esp32_st7735_128x160_touch4_ptt_momentary` | ST7735 TFT + Touch 4 long-press PTT | 128×160 RGB565 | 26 MHz, rotation 0 | Combined candidate; exact panel and momentary TTP223 must be confirmed |
 
 Camera profiles build in the separate `firmware/bella_esp32_cam` project:
 

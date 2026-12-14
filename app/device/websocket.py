@@ -218,6 +218,17 @@ async def device_socket(websocket: WebSocket) -> None:
                     if not _valid_audio_format(message):
                         await _send_error(websocket, "audio_format", "Use mono 16 kHz PCM signed 16-bit little-endian", message.turn_id)
                         continue
+                    client_host = websocket.client.host if websocket.client else "unknown"
+                    if not await websocket.app.state.rate_limiter.allow(
+                        f"device-voice:{client_host}", settings.voice_requests_per_minute
+                    ):
+                        await _send_error(
+                            websocket,
+                            "rate_limit",
+                            "Device voice request limit reached; try again shortly",
+                            message.turn_id,
+                        )
+                        continue
                     active_turn_id = message.turn_id
                     await registry.begin_playback(device_id, active_turn_id)
                     last_turn_id = message.turn_id

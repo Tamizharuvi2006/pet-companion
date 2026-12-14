@@ -10,6 +10,7 @@ from app.device.registry import DeviceRegistry
 from app.device.websocket import router as device_router
 from app.memory.short_term import ShortTermMemory
 from app.services.context_service import ContextService
+from app.services.request_limits import SlidingWindowRateLimiter
 
 DEVICE_ID = "caption-test-device"
 DEVICE_TOKEN = "caption-test-token-long-enough-for-schema"
@@ -82,6 +83,7 @@ def test_device_audio_mini_streams_reply_text_and_persists_caption_toggle(
     registry = DeviceRegistry()
     test_app.state.settings = settings
     test_app.state.device_registry = registry
+    test_app.state.rate_limiter = SlidingWindowRateLimiter()
     test_app.state.whisper = FakeWhisper()
     test_app.state.openrouter_audio_mini = FakeAudioMini()
     test_app.state.memory = ShortTermMemory(settings.max_history_messages)

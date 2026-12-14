@@ -10,9 +10,23 @@ The DevKit opens a WebSocket to `/ws/device`. It sends a `hello` JSON message as
 
 By default, the token is compared against `BELLA_DEVICE_TOKENS` on the server and is never put in a URL. For a temporary presentation only, the owner may set `BELLA_DEVICE_AUTH_REQUIRED=false`; then a valid `device_id` can connect with an empty token. This makes the public `/ws/device` endpoint open to any internet client and can incur provider charges, so restore `true` after the demo. Use `ws://` only on a protected development LAN. For remote access, use `wss://` with certificate verification enabled and a rotated, unique token per device. Do not log the hello payload.
 
+With authentication disabled, no per-device token entries are required. The
+device ID remains mandatory but is only a public label; choose a different ID
+for each ESP that must remain connected at the same time. Device voice starts
+are rate-limited by the client address, and all devices behind the same NAT
+share that limit.
+
 ## Control messages
 
-All JSON control messages carry `type` and `version: 1`. Supported client messages are `hello`, `recording_start`, `recording_end`, `cancel`, `sensor_event`, and `ping`; caption-capable firmware also sends `display_settings_ack`. The server returns `device_ready`, `transcript`, `reply_delta`, `display_settings`, `tts_chunk_start`, `tts_chunk_end`, `turn_complete`, `error`, and `pong`.
+All JSON control messages carry `type` and `version: 1`. Depending on firmware
+capabilities and the current operation, the device may send `hello`,
+`recording_start`, `recording_end`, `cancel`, `sensor_event`, `ping`,
+`face_report`, `face_ack`, `display_settings_ack`, and `playback_started`,
+`playback_drained`, `playback_interrupted`, or `playback_error`. The server may
+return `device_ready`, `transcript`, `reply_delta`, `display_settings`,
+`face_command`, `tts_chunk_start`, `tts_chunk_end`, `tts_chunk_abort`,
+`turn_complete`, `error`, and `pong`. `face_command` is an optional dashboard
+command; ordinary face animation is rendered locally by the ESP.
 
 `recording_start` declares the input format exactly:
 
@@ -61,9 +75,25 @@ NVS, and responds with `display_settings_ack` containing the setting and a
 boot and reports `persisted:false`. Firmware without `caption_overlay_v1` must
 not be told by the backend that the voice command succeeded.
 
-## Runtime behavior
+## Runtime behavior and current touch-profile limitation
 
-DevKit sends PCM frames while Touch 1 is held/toggled to listening, then sends `recording_end`. The backend rejects oversized/out-of-order input, applies an RMS silence check, wraps PCM in WAV for the configured OpenRouter STT path, retains local Faster-Whisper fallback, and streams reply text/audio using the configured default voice engine. In the GPT Audio Mini device path, the provider emits mono 24 kHz PCM; the backend incrementally resamples it to the device's 16 kHz wire format. The browser route `/ws/chat` remains a separate WebM protocol and is not changed into a device protocol.
+Recording is started and ended by `recording_start`/`recording_end`; the
+firmware's optional Touch 4 push-to-talk build starts recording after a 900 ms
+momentary long press and ends it on release. A short tap remains a local wink.
+Combined TFT and Touch 4 PTT profiles are available for the supported ST7789,
+ILI9341, and ST7735 panel sizes. These are compile-time candidates, not proof
+that a friend's physical panel matches. Select a combined profile only after
+identifying both the display and a momentary Touch 4 module. Do not assume that
+any touch pad starts recording unless the selected build explicitly enables
+it.
+
+The backend rejects oversized/out-of-order input, applies an RMS silence
+check, wraps PCM in WAV for the configured OpenRouter STT path, retains local
+Faster-Whisper fallback, and streams reply text/audio using the configured
+default voice engine. In the GPT Audio Mini device path, the provider emits
+mono 24 kHz PCM; the backend incrementally resamples it to the device's 16 kHz
+wire format. The browser route `/ws/chat` remains a separate WebM protocol and
+is not changed into a device protocol.
 
 ## Status APIs
 

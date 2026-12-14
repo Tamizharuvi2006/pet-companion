@@ -1,15 +1,40 @@
 import asyncio
+import base64
+import json
 import logging
+import re
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.device.security import verify_device_token
 from app.device.protocol import PROTOCOL_VERSION, SAMPLE_RATE_HZ
+from app.services.provider_budget import log_budget_summary, provider_budget_scope
+from app.services.streaming_turn_service import stream_turn
+from app.services.voice_trace import VoiceTrace
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/device", tags=["device"])
+TEXT_AUDIO_PCM_CHUNK_BYTES = 3_072  # Multiple of 3, so each base64 chunk is self-contained.
+
+
+class DeviceTextAudioRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+def _authorize_text_audio(
+    request: Request, device_id: str, authorization: str | None
+) -> str:
+    settings = request.app.state.settings
+    if settings.device_auth_required:
+        _authorize(request, device_id, authorization)
+    client_host = request.client.host if request.client else "unknown"
+    # In open demo mode, device IDs are intentionally arbitrary and public.
+    # Key the quota only by client address so rotating IDs cannot bypass it.
+    return client_host
 
 
 def _authorize(request: Request, device_id: str, authorization: str | None) -> None:
@@ -96,4 +121,140 @@ async def capture_camera(
         content=bytes(image),
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store", "X-Bella-Device": device_id},
+    )
+
+
+@router.post("/{device_id}/text-audio")
+async def device_text_audio(
+    device_id: str,
+    body: DeviceTextAudioRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> StreamingResponse:
+    """Stream one text-only GPT Audio Mini turn as NDJSON text and PCM chunks."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", device_id):
+        raise HTTPException(status_code=422, detail="Invalid device ID")
+    settings = request.app.state.settings
+    if settings.voice_test_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Device audio is disabled during bounded browser voice acceptance",
+        )
+    if not settings.openrouter_api_key:
+        raise HTTPException(status_code=503, detail="GPT Audio Mini is not configured")
+
+    principal = _authorize_text_audio(request, device_id, authorization)
+    if not await request.app.state.rate_limiter.allow(
+        f"device-text-audio:{principal}", settings.voice_requests_per_minute
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="Device voice request limit reached; try again shortly",
+            headers={"Retry-After": "60"},
+        )
+    if not await request.app.state.voice_turn_gate.acquire():
+        raise HTTPException(status_code=503, detail="Bella is busy; try again shortly")
+
+    trace = VoiceTrace()
+    queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue(maxsize=8)
+
+    async def publish(event: dict[str, str]) -> None:
+        await queue.put(event)
+
+    async def audio_sink(pcm: bytes) -> None:
+        if len(pcm) % 2:
+            raise RuntimeError("GPT Audio Mini returned an incomplete PCM16 sample")
+        for offset in range(0, len(pcm), TEXT_AUDIO_PCM_CHUNK_BYTES):
+            piece = pcm[offset : offset + TEXT_AUDIO_PCM_CHUNK_BYTES]
+            await publish(
+                {"type": "audio", "data": base64.b64encode(piece).decode("ascii")}
+            )
+
+    async def run_turn() -> None:
+        cancelled = False
+        try:
+            async with provider_budget_scope(settings.voice_test_mode) as budget:
+                try:
+                    audio_model_turn = request.app.state.openrouter_audio_mini.create_turn(
+                        audio_sink=audio_sink,
+                        trace_id=trace.trace_id,
+                    )
+
+                    async def token_sink(token: str, _session_id: str) -> None:
+                        await publish({"type": "text_delta", "text": token})
+
+                    result = await stream_turn(
+                        text=body.text,
+                        session_id=body.session_id,
+                        memory=request.app.state.memory,
+                        context=request.app.state.context,
+                        ai=audio_model_turn,
+                        tts=request.app.state.tts,
+                        token_sink=token_sink,
+                        audio_sink=None,
+                        audio_stream_sink=None,
+                        voice_trace=trace,
+                        spoken_reply=True,
+                    )
+                    trace.mark("device_text_audio_complete", provider="openrouter_gpt_audio_mini")
+                    await publish(
+                        {
+                            "type": "complete",
+                            "session_id": result.session_id,
+                            "trace_id": trace.trace_id,
+                        }
+                    )
+                finally:
+                    await log_budget_summary(budget, trace_id=trace.trace_id)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as error:
+            logger.exception(
+                "Device text-audio turn failed device_id=%s trace_id=%s",
+                device_id,
+                trace.trace_id,
+            )
+            # Keep provider details and request text out of this device stream.
+            await publish(
+                {"type": "error", "message": f"Bella could not finish this turn ({type(error).__name__})."}
+            )
+        finally:
+            if not cancelled:
+                await queue.put(None)
+
+    async def event_stream():
+        task: asyncio.Task[None] | None = None
+        try:
+            # Advertise the provider PCM format before any paid request begins.
+            yield (
+                json.dumps(
+                    {
+                        "type": "ready",
+                        "codec": "pcm_s16le",
+                        "sample_rate_hz": 24_000,
+                        "channels": 1,
+                        "bits_per_sample": 16,
+                        "trace_id": trace.trace_id,
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            task = asyncio.create_task(run_turn())
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield (json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8")
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await request.app.state.voice_turn_gate.release()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )

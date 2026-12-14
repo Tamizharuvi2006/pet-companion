@@ -15,19 +15,27 @@ from app.device.protocol import (
 from app.device.registry import DeviceRegistry
 from app.device.security import verify_device_token
 from app.device.websocket import router as device_websocket_router
+from app.services.request_limits import SlidingWindowRateLimiter
 
 DEVICE_ID = "unit-test-device"
 DEVICE_TOKEN = "test-device-token-long-enough-for-schema"
 
 
-def _app(tmp_path, *, device_auth_required: bool = True) -> FastAPI:
+def _app(
+    tmp_path,
+    *,
+    device_auth_required: bool = True,
+    voice_requests_per_minute: int = 10,
+) -> FastAPI:
     app = FastAPI()
     app.state.settings = Settings(
         device_auth_tokens={DEVICE_ID: DEVICE_TOKEN},
         device_auth_required=device_auth_required,
+        voice_requests_per_minute=voice_requests_per_minute,
         storage_dir=tmp_path,
     )
     app.state.device_registry = DeviceRegistry()
+    app.state.rate_limiter = SlidingWindowRateLimiter()
     app.include_router(device_websocket_router)
     app.include_router(device_http_router)
     return app
@@ -140,6 +148,53 @@ def test_websocket_demo_mode_accepts_any_valid_device_id_without_token(tmp_path)
             ready = websocket.receive_json()
             assert ready["type"] == "device_ready"
             assert ready["device_id"] == "presentation-esp"
+
+
+def test_tokenless_device_voice_rate_limit_is_per_client_not_device_id(tmp_path) -> None:
+    app = _app(
+        tmp_path,
+        device_auth_required=False,
+        voice_requests_per_minute=2,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/device") as websocket:
+            websocket.send_json(
+                {"type": "hello", "version": PROTOCOL_VERSION, "device_id": "presentation-esp"}
+            )
+            assert websocket.receive_json()["type"] == "device_ready"
+
+            for turn_id in (1, 2):
+                websocket.send_json(
+                    {
+                        "type": "recording_start",
+                        "version": PROTOCOL_VERSION,
+                        "turn_id": turn_id,
+                        "sample_rate_hz": 16000,
+                        "channels": 1,
+                        "bits_per_sample": 16,
+                        "codec": "pcm_s16le",
+                    }
+                )
+                websocket.send_json(
+                    {"type": "cancel", "version": PROTOCOL_VERSION, "turn_id": turn_id}
+                )
+                assert websocket.receive_json()["type"] == "turn_complete"
+
+            websocket.send_json(
+                {
+                    "type": "recording_start",
+                    "version": PROTOCOL_VERSION,
+                    "turn_id": 3,
+                    "sample_rate_hz": 16000,
+                    "channels": 1,
+                    "bits_per_sample": 16,
+                    "codec": "pcm_s16le",
+                }
+            )
+            limited = websocket.receive_json()
+
+    assert limited["type"] == "error"
+    assert limited["code"] == "rate_limit"
 
 
 def test_device_token_requirement_can_be_disabled_only_explicitly(monkeypatch) -> None:
