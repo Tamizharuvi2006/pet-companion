@@ -566,15 +566,25 @@ void networkRequestTask(void*) {
       if (operation == NetworkOperation::Health) {
         result.httpStatus = https.GET();
         if (result.httpStatus == HTTP_CODE_OK) {
+          // Read through HTTPClient so Content-Length/chunked framing is fully
+          // consumed before ArduinoJson parses the response body. Parsing the
+          // raw socket stream immediately after GET can see zero bytes and
+          // report InvalidInput even when Render returned valid JSON.
+          const String responseBody = https.getString();
           JsonDocument response;
-          const DeserializationError error = deserializeJson(response, https.getStream());
+          const DeserializationError error = deserializeJson(response, responseBody);
           result.ok = !error && response["status"] == "ok";
           std::strncpy(result.text,
                        result.ok ? "Render health check passed." : "Unexpected health response.",
                        sizeof(result.text) - 1);
           if (error) {
-            Serial.printf("Render /health returned HTTP 200, but JSON parsing failed: %s\n",
-                          error.c_str());
+            const uint8_t firstByte = responseBody.isEmpty()
+                                          ? 0
+                                          : static_cast<uint8_t>(responseBody[0]);
+            Serial.printf(
+                "Render /health returned HTTP 200, but JSON parsing failed: %s "
+                "(body bytes=%u, first byte=0x%02X).\n",
+                error.c_str(), static_cast<unsigned>(responseBody.length()), firstByte);
           } else if (!result.ok) {
             Serial.println("Render /health JSON did not contain status=ok.");
           }
