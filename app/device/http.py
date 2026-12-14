@@ -157,18 +157,29 @@ async def device_text_audio(
 
     trace = VoiceTrace()
     queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue(maxsize=8)
+    audio_pending = bytearray()
 
     async def publish(event: dict[str, str]) -> None:
         await queue.put(event)
 
+    async def publish_audio_chunk(pcm: bytes) -> None:
+        await publish(
+            {"type": "audio", "data": base64.b64encode(pcm).decode("ascii")}
+        )
+
     async def audio_sink(pcm: bytes) -> None:
         if len(pcm) % 2:
             raise RuntimeError("GPT Audio Mini returned an incomplete PCM16 sample")
-        for offset in range(0, len(pcm), TEXT_AUDIO_PCM_CHUNK_BYTES):
-            piece = pcm[offset : offset + TEXT_AUDIO_PCM_CHUNK_BYTES]
-            await publish(
-                {"type": "audio", "data": base64.b64encode(piece).decode("ascii")}
-            )
+        audio_pending.extend(pcm)
+        while len(audio_pending) >= TEXT_AUDIO_PCM_CHUNK_BYTES:
+            piece = bytes(audio_pending[:TEXT_AUDIO_PCM_CHUNK_BYTES])
+            del audio_pending[:TEXT_AUDIO_PCM_CHUNK_BYTES]
+            await publish_audio_chunk(piece)
+
+    async def flush_audio_tail() -> None:
+        if audio_pending:
+            await publish_audio_chunk(bytes(audio_pending))
+            audio_pending.clear()
 
     async def run_turn() -> None:
         cancelled = False
@@ -196,6 +207,7 @@ async def device_text_audio(
                         voice_trace=trace,
                         spoken_reply=True,
                     )
+                    await flush_audio_tail()
                     trace.mark("device_text_audio_complete", provider="openrouter_gpt_audio_mini")
                     await publish(
                         {
@@ -210,6 +222,14 @@ async def device_text_audio(
             cancelled = True
             raise
         except Exception as error:
+            # Preserve any valid partial audio before sending a stream error.
+            try:
+                await flush_audio_tail()
+            except Exception as flush_error:
+                logger.warning(
+                    "Could not flush partial device audio: %s",
+                    type(flush_error).__name__,
+                )
             logger.exception(
                 "Device text-audio turn failed device_id=%s trace_id=%s",
                 device_id,

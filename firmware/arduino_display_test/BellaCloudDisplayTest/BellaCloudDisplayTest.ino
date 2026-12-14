@@ -45,6 +45,9 @@ constexpr int I2S_WS_PIN = 25;
 constexpr int SPEAKER_DIN_PIN = 22;
 constexpr int SPEAKER_SAMPLE_RATE_HZ = 24000;
 constexpr size_t MAX_AUDIO_EVENT_BYTES = 3072;
+constexpr uint32_t HEALTH_CONNECT_TIMEOUT_MS = 12000;
+constexpr uint32_t HEALTH_RESPONSE_TIMEOUT_MS = 15000;
+constexpr uint32_t HEALTH_REFRESH_INTERVAL_MS = 5UL * 60UL * 1000UL;
 
 Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
 
@@ -59,6 +62,9 @@ constexpr uint16_t MUTED = 0xBDF7;
 constexpr uint16_t GREEN = ILI9341_GREEN;
 constexpr uint16_t AMBER = ILI9341_YELLOW;
 constexpr uint16_t RED = ILI9341_RED;
+constexpr size_t CAPTION_MAX_LINE_CHARS = 47;
+constexpr size_t CAPTION_VISIBLE_LINE_COUNT = 6;
+constexpr size_t CAPTION_LINE_BUFFER_SIZE = CAPTION_MAX_LINE_CHARS + 1;
 
 enum class CloudState : uint8_t {
   Starting,
@@ -130,6 +136,8 @@ bool firstPartialCaptionDrawn = false;
 uint32_t lastPartialCaptionDrawAt = 0;
 NetworkOperation activeNetworkOperation = NetworkOperation::Health;
 QueueHandle_t networkResultQueue = nullptr;
+char renderedCaptionLines[CAPTION_VISIBLE_LINE_COUNT][CAPTION_LINE_BUFFER_SIZE]{};
+bool captionPanelInitialized = false;
 
 TouchPad touchPads[] = {
   {14, "HEAD", FaceExpression::Love, false, false, 0},
@@ -229,37 +237,120 @@ void drawExpressionAccents() {
   }
 }
 
-void drawCaption() {
+void drawCaption(bool forceRedraw = false) {
   const int16_t left = 18;
-  int16_t y = 174;
-  constexpr int16_t maxLineChars = 31;  // text size 1; panel width 320
-  tft.fillRoundRect(10, 164, 300, 67, 8, PANEL);
+  constexpr int16_t firstLineY = 174;
+
+  // Adafruit_GFX's built-in font is ASCII-only. Convert common UTF-8
+  // punctuation before drawing so a curly quote or em dash cannot corrupt
+  // the rest of a line. Unsupported scripts are represented by '?' rather
+  // than being rendered as several unrelated UTF-8 bytes.
+  String printable;
+  printable.reserve(caption.length() + 8);
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(caption.c_str());
+  const size_t byteCount = caption.length();
+  for (size_t i = 0; i < byteCount;) {
+    const uint8_t lead = bytes[i];
+    if (lead < 0x80) {
+      if (lead == '\n' || lead == '\t' || (lead >= 0x20 && lead <= 0x7e)) {
+        printable += lead == '\t' ? ' ' : static_cast<char>(lead);
+      }
+      ++i;
+      continue;
+    }
+
+    size_t sequenceLength = 0;
+    if (lead >= 0xc2 && lead <= 0xdf) sequenceLength = 2;
+    else if (lead >= 0xe0 && lead <= 0xef) sequenceLength = 3;
+    else if (lead >= 0xf0 && lead <= 0xf4) sequenceLength = 4;
+    bool validSequence = sequenceLength > 0 && i + sequenceLength <= byteCount;
+    for (size_t j = 1; validSequence && j < sequenceLength; ++j) {
+      validSequence = (bytes[i + j] & 0xc0) == 0x80;
+    }
+    if (!validSequence) {
+      printable += '?';
+      ++i;
+      continue;
+    }
+
+    if (sequenceLength == 3 && lead == 0xe2 && bytes[i + 1] == 0x80) {
+      switch (bytes[i + 2]) {
+        case 0x98: case 0x99: printable += '\''; break;  // ‘ ’
+        case 0x9c: case 0x9d: printable += '"'; break;  // “ ”
+        case 0x93: case 0x94: printable += '-'; break;  // – —
+        case 0xa6: printable += "..."; break;           // …
+        case 0xa2: printable += '*'; break;              // •
+        default: printable += '?'; break;
+      }
+    } else {
+      printable += '?';
+    }
+    i += sequenceLength;
+  }
+
+  // Keep the most recent six wrapped lines. This makes longer streamed
+  // replies scroll naturally instead of leaving only their opening words.
+  char visibleLines[CAPTION_VISIBLE_LINE_COUNT][CAPTION_LINE_BUFFER_SIZE]{};
+  char currentLine[CAPTION_LINE_BUFFER_SIZE]{};
+  size_t lineLength = 0;
+  size_t lineCount = 0;
+  size_t nextLine = 0;
+  auto pushLine = [&]() {
+    while (lineLength && currentLine[lineLength - 1] == ' ') --lineLength;
+    currentLine[lineLength] = '\0';
+    std::strncpy(visibleLines[nextLine], currentLine, CAPTION_LINE_BUFFER_SIZE - 1);
+    visibleLines[nextLine][CAPTION_LINE_BUFFER_SIZE - 1] = '\0';
+    nextLine = (nextLine + 1) % CAPTION_VISIBLE_LINE_COUNT;
+    if (lineCount < CAPTION_VISIBLE_LINE_COUNT) ++lineCount;
+    lineLength = 0;
+    currentLine[0] = '\0';
+  };
+  const char* text = printable.c_str();
+  for (size_t i = 0; text[i]; ++i) {
+    const char character = text[i];
+    if (character == '\n') {
+      pushLine();
+    } else if (character == ' ') {
+      if (lineLength && lineLength < CAPTION_MAX_LINE_CHARS) {
+        currentLine[lineLength++] = ' ';
+        currentLine[lineLength] = '\0';
+      }
+    } else {
+      if (lineLength >= CAPTION_MAX_LINE_CHARS) pushLine();
+      currentLine[lineLength++] = character;
+      currentLine[lineLength] = '\0';
+    }
+  }
+  if (lineLength || lineCount == 0) pushLine();
+
+  if (forceRedraw || !captionPanelInitialized) {
+    tft.fillRoundRect(10, 164, 300, 67, 8, PANEL);
+    for (size_t index = 0; index < CAPTION_VISIBLE_LINE_COUNT; ++index) {
+      renderedCaptionLines[index][0] = '\0';
+    }
+    captionPanelInitialized = true;
+  }
   tft.setTextSize(1);
   tft.setTextColor(WHITE, PANEL);
   tft.setTextWrap(false);
-
-  String line;
-  int16_t lines = 0;
-  int start = 0;
-  while (start < caption.length() && lines < 6) {
-    const int space = caption.indexOf(' ', start);
-    const int end = space < 0 ? caption.length() : space;
-    const String word = caption.substring(start, end);
-    const String candidate = line.length() ? line + " " + word : word;
-    if (candidate.length() > maxLineChars && line.length()) {
+  const size_t firstVisible = lineCount == CAPTION_VISIBLE_LINE_COUNT ? nextLine : 0;
+  for (size_t index = 0; index < CAPTION_VISIBLE_LINE_COUNT; ++index) {
+    const bool lineIsVisible = index < lineCount;
+    const size_t lineIndex = lineIsVisible
+                                 ? (firstVisible + index) % CAPTION_VISIBLE_LINE_COUNT
+                                 : 0;
+    const char* nextText = lineIsVisible ? visibleLines[lineIndex] : "";
+    if (forceRedraw || std::strcmp(renderedCaptionLines[index], nextText) != 0) {
+      const int16_t y = firstLineY + static_cast<int16_t>(index * 9);
+      // Clear only this row, not the full panel, so streamed deltas do not
+      // make the whole caption area flash on every update.
+      tft.fillRect(12, y - 1, 296, 10, PANEL);
       tft.setCursor(left, y);
-      tft.print(line);
-      y += 9;
-      ++lines;
-      line = word;
-    } else {
-      line = candidate;
+      tft.print(nextText);
+      std::strncpy(renderedCaptionLines[index], nextText,
+                   CAPTION_LINE_BUFFER_SIZE - 1);
+      renderedCaptionLines[index][CAPTION_LINE_BUFFER_SIZE - 1] = '\0';
     }
-    start = end + 1;
-  }
-  if (line.length() && lines < 6) {
-    tft.setCursor(left, y);
-    tft.print(line);
   }
 }
 
@@ -286,8 +377,7 @@ bool takeStreamedReplySnapshot(char* destination, size_t capacity) {
   return changed;
 }
 
-void drawScreen() {
-  tft.fillScreen(BG);
+void drawStatusHeader() {
   tft.fillRoundRect(8, 7, 304, 24, 7, PANEL);
   tft.setTextSize(1);
   tft.setTextColor(WHITE, PANEL);
@@ -297,7 +387,12 @@ void drawScreen() {
   tft.setTextColor(stateColor(), PANEL);
   tft.print(stateLabel());
   tft.fillCircle(298, 19, 4, stateColor());
+}
 
+void drawFace() {
+  // Localize expression/blink redraws to the face, rather than clearing the
+  // whole display while a long response is streaming.
+  tft.fillRect(48, 48, 224, 108, BG);
   const bool happy = faceExpression == FaceExpression::Happy;
   if (eyesClosed || happy) {
     drawClosedEye(105, 94);
@@ -318,8 +413,18 @@ void drawScreen() {
   tft.fillTriangle(155, 137, 165, 137, 160, 143, VIOLET);
   drawSmile(happy || faceExpression == FaceExpression::Love);
   drawExpressionAccents();
+}
 
+void drawStatusAndCaption() {
+  drawStatusHeader();
   if (caption.length()) drawCaption();
+}
+
+void drawScreen() {
+  tft.fillScreen(BG);
+  drawStatusHeader();
+  drawFace();
+  if (caption.length()) drawCaption(true);
 }
 
 bool wifiConfigured() {
@@ -345,6 +450,13 @@ void startWifi() {
   WiFi.setAutoReconnect(true);
   WiFi.begin(BELLA_WIFI_SSID, BELLA_WIFI_PASSWORD);
   wifiStartedAt = millis();
+}
+
+uint32_t healthRetryDelayMs() {
+  if (healthAttempts <= 1) return 3000;
+  if (healthAttempts == 2) return 5000;
+  if (healthAttempts == 3) return 10000;
+  return 15000;
 }
 
 bool synchronizeClock(NetworkResult& result) {
@@ -388,9 +500,13 @@ bool setupSpeakerOutput() {
 
   i2s_std_config_t standardConfig = {};
   standardConfig.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SPEAKER_SAMPLE_RATE_HZ);
+  // The provider sends mono PCM16. ESP-IDF's 16-bit mono TX mode swaps the
+  // sample order in each pair; transmit duplicated L/R stereo frames instead
+  // so the MAX98357A receives clean, correctly ordered samples on either
+  // channel-selection setting.
   standardConfig.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
-      I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
-  standardConfig.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+      I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+  standardConfig.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
   standardConfig.gpio_cfg.mclk = I2S_GPIO_UNUSED;
   standardConfig.gpio_cfg.bclk = (gpio_num_t)I2S_BCLK_PIN;
   standardConfig.gpio_cfg.ws = (gpio_num_t)I2S_WS_PIN;
@@ -409,7 +525,7 @@ bool setupSpeakerOutput() {
     return false;
   }
 
-  Serial.println("MAX98357A speaker TX ready: GPIO26 BCLK, GPIO25 WS, GPIO22 DIN; 24 kHz mono PCM.");
+  Serial.println("MAX98357A speaker TX ready: GPIO26 BCLK, GPIO25 WS, GPIO22 DIN; 24 kHz mono PCM duplicated to L/R I2S slots.");
   return true;
 }
 
@@ -502,19 +618,31 @@ class NdjsonSpeakerSink : public Stream {
       }
       const char* encoded = event["data"] | "";
       const size_t encodedLength = std::strlen(encoded);
-      uint8_t pcm[MAX_AUDIO_EVENT_BYTES]{};
+      static uint8_t pcm[MAX_AUDIO_EVENT_BYTES * 2]{};
       size_t decodedLength = 0;
       const int decodeStatus = mbedtls_base64_decode(
-          pcm, sizeof(pcm), &decodedLength,
+          pcm, MAX_AUDIO_EVENT_BYTES, &decodedLength,
           reinterpret_cast<const unsigned char*>(encoded), encodedLength);
       if (decodeStatus != 0 || decodedLength == 0 || decodedLength % 2 != 0) {
         fail("Bella audio chunk could not be decoded as PCM16.");
         return;
       }
+      // Expand mono PCM16 into [left,right] stereo frames in place. Iterate
+      // backwards so expansion cannot overwrite samples not yet copied.
+      for (size_t source = decodedLength; source >= 2; source -= 2) {
+        const uint8_t lowByte = pcm[source - 2];
+        const uint8_t highByte = pcm[source - 1];
+        const size_t destination = (source - 2) * 2;
+        pcm[destination] = lowByte;
+        pcm[destination + 1] = highByte;
+        pcm[destination + 2] = lowByte;
+        pcm[destination + 3] = highByte;
+      }
+      const size_t stereoLength = decodedLength * 2;
       size_t bytesWritten = 0;
       const esp_err_t writeStatus = i2s_channel_write(
-          speakerTxHandle, pcm, decodedLength, &bytesWritten, portMAX_DELAY);
-      if (writeStatus != ESP_OK || bytesWritten != decodedLength) {
+          speakerTxHandle, pcm, stereoLength, &bytesWritten, portMAX_DELAY);
+      if (writeStatus != ESP_OK || bytesWritten != stereoLength) {
         fail("Could not send the PCM audio chunk to the speaker.");
         return;
       }
@@ -554,8 +682,10 @@ void networkRequestTask(void*) {
     WiFiClientSecure client;
     client.useBuiltinCACertBundle();
     HTTPClient https;
-    https.setConnectTimeout(20000);
-    https.setTimeout(operation == NetworkOperation::Health ? 60000 : 120000);
+    https.setConnectTimeout(operation == NetworkOperation::Health
+                                ? HEALTH_CONNECT_TIMEOUT_MS : 20000);
+    https.setTimeout(operation == NetworkOperation::Health
+                         ? HEALTH_RESPONSE_TIMEOUT_MS : 120000);
     const String textAudioUrl = String(BACKEND_BASE_URL) + "/api/device/" +
                                 BELLA_DEVICE_ID + "/text-audio";
     const char* url = operation == NetworkOperation::Health
@@ -660,15 +790,17 @@ void startHealthCheck() {
   if (healthCheckStarted || WiFi.status() != WL_CONNECTED ||
       static_cast<int32_t>(millis() - nextHealthAttemptAt) < 0) return;
   healthCheckStarted = true;
-  ++healthAttempts;
+  if (healthAttempts < 255) ++healthAttempts;
   cloudState = CloudState::CheckingBackend;
   caption = "Checking Render securely. The face keeps running locally.";
-  drawScreen();
+  drawStatusAndCaption();
   if (!startNetworkRequest(NetworkOperation::Health)) {
     cloudState = CloudState::Error;
-    caption = "Could not start the background health check.";
-    drawScreen();
-    Serial.println("Could not create the health-check task.");
+    healthCheckStarted = false;
+    nextHealthAttemptAt = millis() + 3000;
+    caption = "Health check could not start; retrying shortly. Touch still works.";
+    drawStatusAndCaption();
+    Serial.println("Could not create the health-check task; retry scheduled in 3 seconds.");
   }
 }
 
@@ -679,17 +811,27 @@ void handleNetworkResults() {
     networkTaskRunning = false;
     if (result.operation == static_cast<uint8_t>(NetworkOperation::Health)) {
       backendReachable = result.ok;
-      const bool retryHealth = !result.ok && healthAttempts < 2 &&
-                               WiFi.status() == WL_CONNECTED;
       cloudState = result.ok ? CloudState::BackendOnline : CloudState::Error;
       if (result.ok) {
-        caption = "Cloud ready. Enter text in Serial Monitor; Bella streams speech to the speaker.";
-      } else if (retryHealth) {
         healthCheckStarted = false;
-        nextHealthAttemptAt = millis() + 8000;
-        caption = String("Health failed (") + result.httpStatus + "); retrying once. Touch works.";
+        healthAttempts = 0;
+        // An inbound health check every few minutes keeps a presentation
+        // session warm when the ESP32 remains powered and connected.
+        nextHealthAttemptAt = millis() + HEALTH_REFRESH_INTERVAL_MS;
+        caption = "Cloud ready. Enter text in Serial Monitor; Bella streams speech to the speaker.";
+      } else if (WiFi.status() == WL_CONNECTED) {
+        const uint32_t retryDelay = healthRetryDelayMs();
+        healthCheckStarted = false;
+        nextHealthAttemptAt = millis() + retryDelay;
+        caption = String("Render is slow/unavailable; retrying in ") +
+                  (retryDelay / 1000) + "s. Touch still works.";
+        Serial.printf("Render health check failed; next retry in %lu seconds.\n",
+                      static_cast<unsigned long>(retryDelay / 1000));
       } else {
-        caption = String("Health failed (") + result.httpStatus + "). Touch works offline.";
+        cloudState = CloudState::WifiOffline;
+        healthCheckStarted = false;
+        nextHealthAttemptAt = 0;
+        caption = "Wi-Fi is offline; waiting to reconnect. Touch still works.";
       }
       Serial.printf("Render /health HTTP status: %d; healthy=%s\n",
                     result.httpStatus, result.ok ? "yes" : "no");
@@ -707,8 +849,17 @@ void handleNetworkResults() {
       caption = result.text[0] ? result.text : "Cloud audio request failed; see Serial Monitor.";
       Serial.printf("Text/audio request failed; HTTP status: %d; detail: %s\n",
                     result.httpStatus, result.text);
+      if (result.httpStatus < 0 && WiFi.status() == WL_CONNECTED) {
+        // Recheck connectivity after a transport failure, but never repeat a
+        // text/audio call automatically because it may already have been billed.
+        backendReachable = false;
+        healthCheckStarted = false;
+        healthAttempts = 0;
+        nextHealthAttemptAt = millis() + 1500;
+        caption = "Network interrupted; checking Render again. No paid retry sent.";
+      }
     }
-    drawScreen();
+    drawStatusAndCaption();
   }
 }
 
@@ -736,13 +887,13 @@ void requestTextAudioTurn(const String& prompt) {
   cloudState = CloudState::Thinking;
   networkSpeaking = false;
   caption = "Sending text to GPT Audio Mini; the reply will stream to the speaker.";
-  drawScreen();
+  drawStatusAndCaption();
   if (startNetworkRequest(NetworkOperation::TextAudio)) {
     Serial.println("One GPT Audio Mini request started; text and speaker audio stream from Render.");
   } else {
     cloudState = CloudState::Error;
     caption = "Could not start the background chat request.";
-    drawScreen();
+    drawStatusAndCaption();
     Serial.println("Could not create the chat task; no HTTP request was sent.");
   }
 }
@@ -762,7 +913,7 @@ void scanTouchPads(uint32_t now) {
         faceExpression = pad.expression;
         faceExpressionUntil = now + expressionMs;
         eyesClosed = false;
-        drawScreen();
+        drawFace();
         Serial.printf("Touch %s on GPIO%d -> %s expression (local)\n",
                       pad.name, pad.pin,
                       pad.expression == FaceExpression::Love ? "love" :
@@ -775,7 +926,7 @@ void scanTouchPads(uint32_t now) {
       static_cast<int32_t>(now - faceExpressionUntil) >= 0) {
     faceExpression = FaceExpression::Idle;
     eyesClosed = false;
-    drawScreen();
+    drawFace();
   }
 }
 
@@ -787,6 +938,10 @@ void pollWifiAndBackend() {
     if (cloudState == CloudState::WifiConnecting || cloudState == CloudState::WifiOffline) {
       Serial.print("Wi-Fi connected; local address: ");
       Serial.println(WiFi.localIP());
+      if (cloudState == CloudState::WifiOffline) {
+        caption = "Wi-Fi restored; reconnecting to Bella Cloud.";
+        drawStatusAndCaption();
+      }
     }
     wifiTimeoutReported = false;
     startHealthCheck();
@@ -802,8 +957,15 @@ void pollWifiAndBackend() {
       wifiTimeoutReported = true;
       cloudState = CloudState::WifiOffline;
       caption = "Wi-Fi not ready. Face and touch expressions still work locally.";
-      drawScreen();
+      drawStatusAndCaption();
       Serial.println("Wi-Fi connection timed out; local touch display remains active.");
+    } else if (cloudState != CloudState::WifiConnecting &&
+               cloudState != CloudState::WifiOffline) {
+      backendReachable = false;
+      cloudState = CloudState::WifiOffline;
+      caption = "Wi-Fi dropped; waiting for automatic reconnect. Touch still works.";
+      drawStatusAndCaption();
+      Serial.println("Wi-Fi disconnected; ESP32 auto-reconnect remains enabled.");
     }
   }
 }
@@ -849,14 +1011,14 @@ void loop() {
 
   if (networkTaskRunning && networkSpeaking && cloudState != CloudState::Speaking) {
     cloudState = CloudState::Speaking;
-    drawScreen();
+    drawStatusHeader();
   }
 
   char liveReply[640]{};
   if (takeStreamedReplySnapshot(liveReply, sizeof(liveReply))) {
     if (!firstPartialCaptionDrawn || now - lastPartialCaptionDrawAt >= 180) {
       caption = liveReply;
-      drawCaption();  // Only redraw the caption box as streamed text arrives.
+      drawCaption();  // Repaint only caption rows whose text changed.
       firstPartialCaptionDrawn = true;
       lastPartialCaptionDrawAt = now;
     }
@@ -865,11 +1027,11 @@ void loop() {
   if (faceExpression != FaceExpression::Happy) {
     if (!eyesClosed && now >= nextBlinkAt) {
       eyesClosed = true;
-      drawScreen();
+      drawFace();
       blinkEndsAt = now + 145;
     } else if (eyesClosed && now >= blinkEndsAt) {
       eyesClosed = false;
-      drawScreen();
+      drawFace();
       nextBlinkAt = now + 2600 + random(0, 2400);
     }
   }

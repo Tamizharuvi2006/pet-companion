@@ -47,7 +47,10 @@ def test_device_text_audio_streams_text_and_bounded_pcm_chunks(tmp_path, monkeyp
 
     async def fake_stream_turn(**kwargs):
         await kwargs["token_sink"]("Hello ", "session-1")
-        await kwargs["ai"].audio_sink(pcm)
+        # Provider SSE audio may arrive in arbitrary partial PCM segments.
+        await kwargs["ai"].audio_sink(pcm[:1000])
+        await kwargs["ai"].audio_sink(pcm[1000:4000])
+        await kwargs["ai"].audio_sink(pcm[4000:])
         await kwargs["token_sink"]("there.", "session-1")
         return SimpleNamespace(session_id="session-1", reply="Hello there.")
 
